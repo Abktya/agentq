@@ -1,12 +1,15 @@
 """End-to-end tests: real git repository, real processes, fake agent."""
 import importlib
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
+
+from agentq import _os
 
 FAKE = str(Path(__file__).with_name("fake_agent.py"))
 
@@ -23,9 +26,10 @@ def env(tmp_path, monkeypatch):
     (repo / "a.txt").write_text("a\n")
     git(repo, "add", "-A")
     git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
-    args = [FAKE, "{prompt}", "{output}"]
+    args = [FAKE, "{output}", "{prompt}"]
     cfg = tmp_path / "agents.json"
-    cfg.write_text(json.dumps({"agents": {"fake": {"bin": sys.executable, "read_args": args, "write_args": args}}}))
+    cfg.write_text(json.dumps({"agents": {"fake": {"bin": sys.executable, "read_args": args, "write_args": args},
+                                         "piped": {"bin": sys.executable, "read_args": args[:2]}}}))
     for k, v in {"AGENTQ_HOME": tmp_path / "q", "AGENTQ_CONFIG": cfg, "AGENTQ_ALLOWED_ROOTS": tmp_path,
                  "AGENTQ_MAX_PARALLEL": 2, "AGENTQ_LAUNCHER": "popen", "AGENTQ_POLL_SECONDS": 0.1,
                  "MCP_SECRET": "leak"}.items():
@@ -47,13 +51,13 @@ def wait(core, job_id, states=("done", "failed", "timeout"), limit=20):
 def settle(core, pid):
     """Wait until the runner has finished cleaning up."""
     end = time.time() + 15
-    while core._pid_alive(pid) and time.time() < end:
+    while _os.pid_alive(pid) and time.time() < end:
         time.sleep(0.05)
-        try:
-            import os
-            os.waitpid(pid, os.WNOHANG)
-        except ChildProcessError:
-            pass
+        if hasattr(os, "WNOHANG"):
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
 
 
 def test_write_stays_on_its_own_branch(env):
@@ -85,7 +89,33 @@ def test_read_job_changes_are_discarded(env):
 def test_secrets_are_scrubbed_and_prompt_is_marked(env):
     core, repo = env
     m = wait(core, core.submit("fake", "hi", str(repo))["job_id"])
-    assert core.result(m["job_id"])["result"] == "secret=None readonly=True"
+    assert core.result(m["job_id"])["result"] == "secret=None readonly=True last=hi"
+
+
+@pytest.mark.parametrize("agent", ["fake", "piped"])
+def test_special_characters_reach_the_agent(env, agent):
+    core, repo = env
+    text = 'şğı "quoted" & echo %PATH% $HOME `x` \\'
+    m = wait(core, core.submit(agent, "first line\n" + text, str(repo))["job_id"])
+    assert core.result(m["job_id"])["result"].endswith("last=" + text)
+
+
+def test_batch_files_never_receive_the_prompt_as_an_argument(env, monkeypatch):
+    core, _ = env
+    monkeypatch.setattr(core._os, "WINDOWS", True)
+    core._require_real_exe("agent.exe")
+    with pytest.raises(ValueError):
+        core._require_real_exe("C:/tools/agent.CMD")
+
+
+def test_timeout_stops_child_processes_too(env):
+    core, repo = env
+    m = wait(core, core.submit("fake", "SPAWN SLEEP", str(repo), timeout=3)["job_id"])
+    child = int((core.JOBS / m["job_id"] / "last_message.txt.child").read_text())
+    end = time.time() + 5
+    while _os.pid_alive(child) and time.time() < end:
+        time.sleep(0.1)
+    assert m["status"] == "timeout" and not _os.pid_alive(child)
 
 
 def test_failure_and_timeout(env):

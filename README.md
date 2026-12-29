@@ -29,7 +29,7 @@ I designed agentq for my own work and built it with Claude and Codex. This repos
 
 ## Install
 
-You need Linux or macOS, Python 3.10+, git, and at least one agent CLI that is already signed in.
+You need Linux, macOS or Windows, Python 3.10+, git, and at least one agent CLI that is already signed in.
 
 ```bash
 git clone https://github.com/Abktya/agentq
@@ -59,17 +59,19 @@ agentq cleanup <job_id> --delete-branch
 
 ## Add your own agent
 
-Point `AGENTQ_CONFIG` at a JSON file. [examples/agents.json](examples/agents.json) shows a Codex wrapper for a cheaper model and a generic command. The placeholders `{prompt}`, `{model}`, `{cwd}` and `{output}` must each be a whole argument.
+Point `AGENTQ_CONFIG` at a JSON file. [examples/agents.json](examples/agents.json) shows a Codex wrapper for a cheaper model and a generic command. The placeholders `{prompt}`, `{model}`, `{cwd}` and `{output}` must each be a whole argument. Leave `{prompt}` out to send the prompt on standard input.
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `AGENTQ_HOME` | `~/.agentq` | Job records and worktrees |
-| `AGENTQ_ALLOWED_ROOTS` | Your home folder | Folders agents may be started in, separated by `:` |
+| `AGENTQ_ALLOWED_ROOTS` | Your home folder | Folders agents may be started in, separated by `:` (`;` on Windows) |
 | `AGENTQ_MAX_PARALLEL` | `3` | Jobs running at once |
 | `AGENTQ_SCRUB_ENV` | `MCP_*,AUTH0_*,TOKEN` | Environment variables to hold back |
 | `AGENTQ_LAUNCHER` | `auto` | `popen` turns off `systemd-run` on Linux |
 
 On Linux, jobs start through `systemd-run --user` when it is available, so they survive a restart of the MCP server. They then see your systemd user environment, not your shell's. If an agent needs an API key from the shell, set `AGENTQ_LAUNCHER=popen`.
+
+On Windows, use PowerShell or any terminal; the commands are the same. Agents installed as `.cmd` files, which is how npm installs them, must read the prompt from standard input. agentq does this for Codex. It refuses to put a prompt on a batch file's command line, because `cmd.exe` would interpret characters such as `&` and `%`.
 
 ## Limits
 

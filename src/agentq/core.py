@@ -8,12 +8,10 @@ Asynchronous job queue for coding agents.
 """
 from __future__ import annotations
 
-import fcntl
 import fnmatch
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -21,13 +19,15 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import _os
+
 HOME = Path.home()
 BASE = Path(os.environ.get("AGENTQ_HOME", HOME / ".agentq")).expanduser().resolve()
 JOBS = BASE / "jobs"
 WORKTREES = BASE / "worktrees"
-# Folders agents may be started in, separated by ":"
+# Folders agents may be started in, separated by ":" (";" on Windows)
 ALLOWED_ROOTS = [Path(p).expanduser().resolve()
-                 for p in os.environ.get("AGENTQ_ALLOWED_ROOTS", str(HOME)).split(":") if p.strip()]
+                 for p in os.environ.get("AGENTQ_ALLOWED_ROOTS", str(HOME)).split(os.pathsep) if p.strip()]
 MAX_PARALLEL = max(1, int(os.environ.get("AGENTQ_MAX_PARALLEL", "3")))
 DEFAULT_TIMEOUT = 1800
 MAX_TIMEOUT = 7200
@@ -60,7 +60,7 @@ def _load_agents() -> dict:
     agents = {k: dict(v) for k, v in BUILTIN_AGENTS.items()}
     path = os.environ.get("AGENTQ_CONFIG")
     if path:
-        for name, spec in json.loads(Path(path).expanduser().read_text())["agents"].items():
+        for name, spec in json.loads(Path(path).expanduser().read_text(encoding="utf-8"))["agents"].items():
             if not name.replace("-", "").replace("_", "").isalnum():
                 raise ValueError(f"Invalid agent name: {name}")
             merged = {"kind": "command", "default_model": None, "desc": "", **spec}
@@ -82,7 +82,10 @@ def _find_bin(name: str) -> str | None:
 
 
 def _agent_path() -> str:
-    return f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "/usr/bin:/bin")
+    path = os.environ.get("PATH", os.defpath)
+    if _os.WINDOWS:
+        return path
+    return f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:{path}"
 
 
 def _now() -> str:
@@ -99,20 +102,19 @@ def _job_dir(job_id: str) -> Path:
 
 
 def _read_meta(d: Path) -> dict:
-    return json.loads((d / "meta.json").read_text())
+    return json.loads(_os.retry_sharing(lambda: (d / "meta.json").read_text(encoding="utf-8")))
 
 
 def _write_meta(d: Path, meta: dict) -> None:
     # Atomic write, so nobody reads a half-written meta.json
     tmp = d / f"meta.json.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(meta, indent=1, ensure_ascii=False))
-    tmp.replace(d / "meta.json")
+    tmp.write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding="utf-8")
+    _os.retry_sharing(lambda: tmp.replace(d / "meta.json"))
 
 
 def _update(d: Path, **kw) -> dict:
     # The runner and a client can write at the same time, so lock per job
-    with open(d / ".lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _os.file_lock(d / ".lock"):
         meta = _read_meta(d)
         # A cancelled job keeps its status
         if meta.get("status") == "cancelled":
@@ -123,25 +125,18 @@ def _update(d: Path, **kw) -> dict:
 
 
 def _git(cwd: str | Path, *args: str, check: bool = True, strip: bool = True) -> str:
-    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, errors="replace")
+    # Bytes, not text mode: newline translation would corrupt patches of CRLF files
+    long_paths = ["-c", "core.longpaths=true"] if _os.WINDOWS else []
+    r = subprocess.run(["git", *long_paths, "-C", str(cwd), *args], capture_output=True)
     if check and r.returncode != 0:
-        raise RuntimeError(f"git {args[0]}: {r.stderr.strip()}")
-    return r.stdout.strip() if strip else r.stdout
+        raise RuntimeError(f"git {args[0]}: {r.stderr.decode('utf-8', 'replace').strip()}")
+    out = r.stdout.decode("utf-8", "surrogateescape")
+    return out.strip() if strip else out
 
 
 def _git_root(path: Path) -> str | None:
-    r = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    return r.stdout.strip() if r.returncode == 0 else None
-
-
-def _pid_alive(pid: int | None) -> bool:
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+    r = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True)
+    return str(Path(r.stdout.decode("utf-8").strip()).resolve()) if r.returncode == 0 else None
 
 
 def _running_count() -> int:
@@ -151,7 +146,7 @@ def _running_count() -> int:
             m = _read_meta(d)
         except (OSError, ValueError):
             continue
-        n += m.get("status") == "running" and _pid_alive(m.get("pid"))
+        n += m.get("status") == "running" and _os.pid_alive(m.get("pid"))
     return n
 
 
@@ -159,8 +154,7 @@ def _acquire_slot(d: Path) -> bool:
     """Mark the job as running once a slot is free. Return False if it was cancelled."""
     while True:
         # Count and claim under one lock, so two jobs cannot take the same slot
-        with open(BASE / ".slots.lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with _os.file_lock(BASE / ".slots.lock"):
             if _read_meta(d)["status"] == "cancelled":
                 return False
             if _running_count() < MAX_PARALLEL:
@@ -178,7 +172,8 @@ def _validate_workdir(workdir: str) -> Path:
 
 
 # --- Building commands and reading output ---------------------------------------
-def _build_cmd(agent: str, model: str | None, mode: str, cwd: str, prompt: str, d: Path) -> list[str]:
+def _build_cmd(agent: str, model: str | None, mode: str, cwd: str, prompt: str, d: Path) -> tuple[list[str], str | None]:
+    """Return the command and, when the prompt is not an argument, the text for its standard input."""
     spec = AGENTS[agent]
     binary = _find_bin(spec["bin"]) or spec["bin"]
     last = str(d / "last_message.txt")
@@ -187,27 +182,40 @@ def _build_cmd(agent: str, model: str | None, mode: str, cwd: str, prompt: str, 
         cmd = [binary, "exec", "--skip-git-repo-check", "--json", "-C", cwd, "-o", last]
         cmd += (["--sandbox", "workspace-write", "-c", 'approval_policy="never"']
                 if mode == "write" else ["--sandbox", "read-only"])
-        return cmd + (["-m", model] if model else []) + [prompt]
+        cmd += ["-m", model] if model else []
+        # npm installs Codex as a .cmd file on Windows; stdin keeps the prompt away from cmd.exe
+        return (cmd + ["-"], prompt) if _os.WINDOWS else (cmd + [prompt], None)
 
     if spec["kind"] == "antigravity":
         # Nobody can answer prompts in a headless run; the worktree keeps edits apart
         cmd = [binary, "--sandbox", "--no-server", "--mode", "plan" if mode == "read" else "accept-edits",
                "--dangerously-skip-permissions", "--output-format", "json"]
         # --print takes a value, so it must stay last, directly before the prompt
-        return cmd + (["--model", model] if model else []) + ["--print", prompt]
+        _require_real_exe(binary)
+        return cmd + (["--model", model] if model else []) + ["--print", prompt], None
 
     values = {"{prompt}": prompt, "{model}": model or "", "{cwd}": cwd, "{output}": last}
     args = spec.get("write_args" if mode == "write" else "read_args")
     if args is None:
         raise ValueError(f"{agent} does not support mode '{mode}'")
-    return [binary, *(values.get(a, a) for a in args)]
+    if "{prompt}" not in args:
+        return [binary, *(values.get(a, a) for a in args)], prompt
+    _require_real_exe(binary)
+    return [binary, *(values.get(a, a) for a in args)], None
+
+
+def _require_real_exe(binary: str) -> None:
+    """Refuse to pass a prompt through cmd.exe, which would interpret characters such as & and %."""
+    if _os.WINDOWS and binary.lower().endswith((".cmd", ".bat")):
+        raise ValueError(f"{Path(binary).name} is a batch file. Use the .exe, or leave {{prompt}} out of the "
+                         "arguments to send the prompt on standard input.")
 
 
 def _parse_output(agent: str, d: Path) -> tuple[str, dict]:
     """Extract the agent's final message and, if reported, its token usage."""
-    raw = (d / "output.log").read_text(errors="replace") if (d / "output.log").exists() else ""
+    raw = (d / "output.log").read_text(encoding="utf-8", errors="replace") if (d / "output.log").exists() else ""
     last = d / "last_message.txt"
-    text = last.read_text(errors="replace") if last.exists() else ""
+    text = last.read_text(encoding="utf-8", errors="replace") if last.exists() else ""
     usage: dict = {}
     if AGENTS[agent]["kind"] == "codex":
         for line in raw.splitlines():
@@ -229,16 +237,14 @@ def _parse_output(agent: str, d: Path) -> tuple[str, dict]:
 
 
 # --- Runner (background process) -------------------------------------------
-def _kill_group(proc: subprocess.Popen) -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+def _stop(proc: subprocess.Popen) -> None:
+    for force in (False, True):
+        _os.kill_tree(proc.pid, force)
         try:
-            os.killpg(proc.pid, sig)
             proc.wait(timeout=5)
             return
         except subprocess.TimeoutExpired:
             continue
-        except ProcessLookupError:
-            return
 
 
 def run_job(job_id: str) -> None:
@@ -256,28 +262,30 @@ def run_job(job_id: str) -> None:
             cwd = str(wt / os.path.relpath(meta["workdir"], root))
             _update(d, worktree=str(wt))
 
-        prompt = (d / "prompt.txt").read_text()
+        prompt = (d / "prompt.txt").read_text(encoding="utf-8")
         if meta["mode"] == "read":
             prompt = READ_ONLY_PREFIX + prompt
-        cmd = _build_cmd(meta["agent"], meta["model"], meta["mode"], cwd, prompt, d)
+        cmd, stdin_text = _build_cmd(meta["agent"], meta["model"], meta["mode"], cwd, prompt, d)
         env = {k: v for k, v in os.environ.items()
                if not any(fnmatch.fnmatchcase(k, p) for p in SCRUB_ENV)}
         env["PATH"] = _agent_path()
 
         t0, timed_out = time.time(), False
-        with open(d / "output.log", "wb") as out:
-            proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out,
-                                    stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        # A file, not a pipe, so an agent that ignores its input cannot block the runner
+        (d / "stdin.txt").write_text(stdin_text or "", encoding="utf-8")
+        with open(d / "output.log", "wb") as out, open(d / "stdin.txt", "rb") as stdin:
+            proc = subprocess.Popen(cmd, cwd=cwd, stdin=stdin, stdout=out, stderr=subprocess.STDOUT,
+                                    env=env, **_os.agent_popen_args())
             if _update(d, child_pid=proc.pid)["status"] == "cancelled":
-                _kill_group(proc)
+                _stop(proc)
             try:
                 rc = proc.wait(timeout=meta["timeout"])
             except subprocess.TimeoutExpired:
-                _kill_group(proc)
+                _stop(proc)
                 rc, timed_out = -9, True
 
         text, usage = _parse_output(meta["agent"], d)
-        (d / "result.txt").write_text(text)
+        (d / "result.txt").write_text(text, encoding="utf-8")
         extra = _collect_changes(d, meta, wt) if wt else {}
         _update(d, status="timeout" if timed_out else "done" if rc == 0 else "failed",
                 exit_code=rc, finished=_now(), duration_s=round(time.time() - t0, 1), usage=usage, **extra)
@@ -297,7 +305,7 @@ def _collect_changes(d: Path, meta: dict, wt: Path) -> dict:
     out = {"diff_stat": _git(wt, "diff", "--cached", "--stat", meta["base_ref"])}
     if not diff:
         return out
-    (d / "diff.patch").write_text(diff)
+    (d / "diff.patch").write_bytes(diff.encode("utf-8", "surrogateescape"))
     if meta["mode"] == "read":
         return out | {"warning": "The agent changed files in a read-only job. Changes were discarded (see diff.patch)."}
     if _git(wt, "diff", "--cached", "--name-only"):
@@ -338,7 +346,7 @@ def submit(agent: str, prompt: str, workdir: str, mode: str = "read", model: str
         meta["branch"] = f"agent/{agent}-{job_id}"
     d = JOBS / job_id
     d.mkdir(parents=True, mode=0o700)
-    (d / "prompt.txt").write_text(prompt)
+    (d / "prompt.txt").write_text(prompt, encoding="utf-8")
     _write_meta(d, meta)
     return _spawn_runner(job_id, d)
 
@@ -356,15 +364,14 @@ def _spawn_runner(job_id: str, d: Path) -> dict:
         if r.returncode == 0:
             return _update(d, launcher="systemd-run")
     with open(d / "runner.err", "wb") as err:
-        subprocess.Popen(runner, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
-                         start_new_session=True)
+        _os.spawn_detached(runner, err)
     return _update(d, launcher="popen")
 
 
 def status(job_id: str) -> dict:
     d = _job_dir(job_id)
     m = _read_meta(d)
-    if m["status"] == "running" and not _pid_alive(m.get("pid")):
+    if m["status"] == "running" and not _os.pid_alive(m.get("pid")):
         m = _read_meta(d)  # the job may have finished in the meantime
         if m["status"] == "running":
             m = _update(d, status="failed", error="The runner process ended unexpectedly", finished=_now())
@@ -377,7 +384,7 @@ def result(job_id: str, include_diff: bool = False) -> dict:
     files = [("result", "result.txt")] + ([("diff", "diff.patch")] if include_diff else [])
     for key, name in files:
         if (d / name).exists():
-            t = (d / name).read_text(errors="replace")
+            t = (d / name).read_text(encoding="utf-8", errors="replace")
             out[key] = t if len(t) <= MAX_RESULT_CHARS else t[:MAX_RESULT_CHARS] + "\n...[truncated]"
     return out
 
@@ -388,11 +395,8 @@ def cancel(job_id: str) -> dict:
         return _read_meta(d)
     m = _update(d, status="cancelled", finished=_now())
     # Stop only the agent; the runner does its own cleanup
-    if _pid_alive(m.get("child_pid")):
-        try:
-            os.killpg(m["child_pid"], signal.SIGTERM)
-        except OSError:
-            pass
+    if _os.pid_alive(m.get("child_pid")):
+        _os.kill_tree(m["child_pid"])
     return m
 
 
@@ -400,7 +404,7 @@ def cleanup(job_id: str, delete_branch: bool = False) -> dict:
     """Remove the worktree of a reviewed write job; the branch stays by default."""
     d = _job_dir(job_id)
     m = status(job_id)
-    if m["status"] in ("queued", "running") or (m["status"] == "cancelled" and _pid_alive(m.get("pid"))):
+    if m["status"] in ("queued", "running") or (m["status"] == "cancelled" and _os.pid_alive(m.get("pid"))):
         raise ValueError("The job is still active. Cancel it or wait for it to stop.")
     if m.get("worktree") and Path(m["worktree"]).exists():
         _git(m["git_root"], "worktree", "remove", "--force", m["worktree"])

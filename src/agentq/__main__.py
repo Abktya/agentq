@@ -10,6 +10,8 @@ def main() -> None:
     if len(sys.argv) == 3 and sys.argv[1] == "_run":  # internal: background runner
         core.run_job(sys.argv[2])
         return
+    for stream in (sys.stdout, sys.stderr):  # Windows consoles may not default to UTF-8
+        stream.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(prog="agentq", description="Isolated job queue for coding agents")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("submit", help="queue a job")
