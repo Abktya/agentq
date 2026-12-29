@@ -1,4 +1,4 @@
-"""Kuyruğu MCP araçları olarak sunar (stdio)."""
+"""Expose the queue as MCP tools (stdio)."""
 from mcp.server.fastmcp import FastMCP
 
 from . import core

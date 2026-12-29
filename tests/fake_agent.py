@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Testler için sahte ajan: prompt'taki komutu uygular, ağ kullanmaz."""
+"""Fake agent for the tests: acts on keywords in the prompt, uses no network."""
 import os
 import subprocess
 import sys

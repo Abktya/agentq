@@ -38,6 +38,8 @@ pip install .
 agentq agents
 ```
 
+Install from this repository, not with `pip install agentq`. That name on PyPI belongs to an unrelated project.
+
 Add it to Claude Code:
 
 ```bash

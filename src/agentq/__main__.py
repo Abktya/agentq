@@ -1,4 +1,4 @@
-"""Komut satırı arayüzü."""
+"""Command-line interface."""
 import argparse
 import json
 import sys
@@ -7,7 +7,7 @@ from . import core
 
 
 def main() -> None:
-    if len(sys.argv) == 3 and sys.argv[1] == "_run":  # iç kullanım: arka plan çalıştırıcısı
+    if len(sys.argv) == 3 and sys.argv[1] == "_run":  # internal: background runner
         core.run_job(sys.argv[2])
         return
     p = argparse.ArgumentParser(prog="agentq", description="Isolated job queue for coding agents")

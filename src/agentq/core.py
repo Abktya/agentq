@@ -1,10 +1,10 @@
 """
-Kodlama ajanları için asenkron görev kuyruğu.
+Asynchronous job queue for coding agents.
 
-- Her görev ayrı süreçte çalışır; durum ve sonuç dosyalara yazılır.
-- read  : git reposunda ayrık (detached) worktree'de çalışır; değişiklikler atılır.
-- write : ayrı branch + worktree; değişiklikler yalnızca o branch'e commit edilir.
-- Aynı anda en fazla MAX_PARALLEL görev çalışır, fazlası sırada bekler.
+- Each job runs in its own process; state and results are written to files.
+- read  : runs in a detached git worktree; any changes are discarded.
+- write : own branch and worktree; changes are committed to that branch only.
+- At most MAX_PARALLEL jobs run at once; the rest wait in the queue.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ HOME = Path.home()
 BASE = Path(os.environ.get("AGENTQ_HOME", HOME / ".agentq")).expanduser().resolve()
 JOBS = BASE / "jobs"
 WORKTREES = BASE / "worktrees"
-# İzinli kök dizinler (":" ile ayrılmış)
+# Folders agents may be started in, separated by ":"
 ALLOWED_ROOTS = [Path(p).expanduser().resolve()
                  for p in os.environ.get("AGENTQ_ALLOWED_ROOTS", str(HOME)).split(":") if p.strip()]
 MAX_PARALLEL = max(1, int(os.environ.get("AGENTQ_MAX_PARALLEL", "3")))
@@ -34,11 +34,11 @@ MAX_TIMEOUT = 7200
 MAX_RESULT_CHARS = 60_000
 POLL_S = float(os.environ.get("AGENTQ_POLL_SECONDS", "2"))
 
-# Ajanlara geçirilmeyecek ortam değişkeni kalıpları
+# Patterns of environment variables that are not passed to agents
 SCRUB_ENV = [p.strip() for p in os.environ.get(
     "AGENTQ_SCRUB_ENV", "MCP_*,AUTH0_*,TOKEN").split(",") if p.strip()]
 
-# Commit'e girmemesi gereken önbellek ve geçici dosyalar
+# Cache and temporary files that must not end up in a commit
 _JUNK_PATHSPECS = [f":(exclude,glob){g}" for g in (
     "**/__pycache__/**", "**/*.pyc", "**/.pytest_cache/**", "**/.DS_Store",
     "**/node_modules/**", "**/.mypy_cache/**", "**/.ruff_cache/**")]
@@ -56,7 +56,7 @@ BUILTIN_AGENTS = {
 
 
 def _load_agents() -> dict:
-    """Yerleşik ajanları, varsa AGENTQ_CONFIG dosyasındakilerle birleştirir."""
+    """Merge the built-in agents with those in AGENTQ_CONFIG, if set."""
     agents = {k: dict(v) for k, v in BUILTIN_AGENTS.items()}
     path = os.environ.get("AGENTQ_CONFIG")
     if path:
@@ -73,7 +73,7 @@ def _load_agents() -> dict:
 AGENTS = _load_agents()
 
 
-# --- Yardımcılar -----------------------------------------------------------
+# --- Helpers ---------------------------------------------------------------
 def _find_bin(name: str) -> str | None:
     p = Path(name).expanduser()
     if p.is_absolute():
@@ -103,18 +103,18 @@ def _read_meta(d: Path) -> dict:
 
 
 def _write_meta(d: Path, meta: dict) -> None:
-    # Atomik yazım: yarım kalmış meta.json okunmasın
+    # Atomic write, so nobody reads a half-written meta.json
     tmp = d / f"meta.json.{os.getpid()}.tmp"
     tmp.write_text(json.dumps(meta, indent=1, ensure_ascii=False))
     tmp.replace(d / "meta.json")
 
 
 def _update(d: Path, **kw) -> dict:
-    # Çalıştırıcı ve istemci aynı anda yazabildiği için görev bazında kilitlenir
+    # The runner and a client can write at the same time, so lock per job
     with open(d / ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         meta = _read_meta(d)
-        # İptal edilen görevin durumu sonradan ezilmez
+        # A cancelled job keeps its status
         if meta.get("status") == "cancelled":
             kw.pop("status", None)
         meta.update(kw)
@@ -156,9 +156,9 @@ def _running_count() -> int:
 
 
 def _acquire_slot(d: Path) -> bool:
-    """Boş yer açılınca görevi 'running' yapar. İptal edildiyse False döner."""
+    """Mark the job as running once a slot is free. Return False if it was cancelled."""
     while True:
-        # Sayma ve işaretleme tek kilit altında: iki görev aynı yeri kapamaz
+        # Count and claim under one lock, so two jobs cannot take the same slot
         with open(BASE / ".slots.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if _read_meta(d)["status"] == "cancelled":
@@ -177,7 +177,7 @@ def _validate_workdir(workdir: str) -> Path:
     return p
 
 
-# --- Komut üretimi ve çıktı okuma ------------------------------------------
+# --- Building commands and reading output ---------------------------------------
 def _build_cmd(agent: str, model: str | None, mode: str, cwd: str, prompt: str, d: Path) -> list[str]:
     spec = AGENTS[agent]
     binary = _find_bin(spec["bin"]) or spec["bin"]
@@ -190,10 +190,10 @@ def _build_cmd(agent: str, model: str | None, mode: str, cwd: str, prompt: str, 
         return cmd + (["-m", model] if model else []) + [prompt]
 
     if spec["kind"] == "antigravity":
-        # Başsız çalışmada onaylar otomatik verilir; yalıtımı worktree sağlar
+        # Nobody can answer prompts in a headless run; the worktree keeps edits apart
         cmd = [binary, "--sandbox", "--no-server", "--mode", "plan" if mode == "read" else "accept-edits",
                "--dangerously-skip-permissions", "--output-format", "json"]
-        # --print değer alan bir parametredir, prompt ile birlikte en sonda kalmalı
+        # --print takes a value, so it must stay last, directly before the prompt
         return cmd + (["--model", model] if model else []) + ["--print", prompt]
 
     values = {"{prompt}": prompt, "{model}": model or "", "{cwd}": cwd, "{output}": last}
@@ -204,7 +204,7 @@ def _build_cmd(agent: str, model: str | None, mode: str, cwd: str, prompt: str, 
 
 
 def _parse_output(agent: str, d: Path) -> tuple[str, dict]:
-    """Ajanın son mesajını ve varsa token kullanımını çıkarır."""
+    """Extract the agent's final message and, if reported, its token usage."""
     raw = (d / "output.log").read_text(errors="replace") if (d / "output.log").exists() else ""
     last = d / "last_message.txt"
     text = last.read_text(errors="replace") if last.exists() else ""
@@ -228,7 +228,7 @@ def _parse_output(agent: str, d: Path) -> tuple[str, dict]:
     return text or raw[-8000:], usage
 
 
-# --- Çalıştırıcı (arka plan süreci) ----------------------------------------
+# --- Runner (background process) -------------------------------------------
 def _kill_group(proc: subprocess.Popen) -> None:
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
@@ -281,7 +281,7 @@ def run_job(job_id: str) -> None:
         extra = _collect_changes(d, meta, wt) if wt else {}
         _update(d, status="timeout" if timed_out else "done" if rc == 0 else "failed",
                 exit_code=rc, finished=_now(), duration_s=round(time.time() - t0, 1), usage=usage, **extra)
-    except Exception as e:  # her hata görev kaydına yazılır
+    except Exception as e:  # record every failure on the job
         _update(d, status="failed", error=f"{type(e).__name__}: {e}", finished=_now())
     finally:
         if wt and meta["mode"] == "read":
@@ -290,9 +290,9 @@ def run_job(job_id: str) -> None:
 
 
 def _collect_changes(d: Path, meta: dict, wt: Path) -> dict:
-    """Worktree'deki değişiklikleri kaydeder; write modunda ajan branch'ine commit eder."""
+    """Save the worktree's changes; in write mode, commit them to the agent's branch."""
     _git(wt, "add", "-A", "--", ".", *_JUNK_PATHSPECS)
-    # Ajan kendisi commit atmış olabilir; fark her zaman başlangıç noktasına göre alınır
+    # The agent may have committed by itself, so always diff against the starting point
     diff = _git(wt, "diff", "--cached", meta["base_ref"], strip=False)
     out = {"diff_stat": _git(wt, "diff", "--cached", "--stat", meta["base_ref"])}
     if not diff:
@@ -306,10 +306,10 @@ def _collect_changes(d: Path, meta: dict, wt: Path) -> dict:
     return out | {"commit": _git(wt, "rev-parse", "HEAD")}
 
 
-# --- Genel API -------------------------------------------------------------
+# --- Public API ------------------------------------------------------------
 def submit(agent: str, prompt: str, workdir: str, mode: str = "read", model: str | None = None,
            timeout: int = DEFAULT_TIMEOUT, inplace: bool = False, base_ref: str | None = None) -> dict:
-    """Görevi sıraya alır ve hemen görev kaydını döndürür."""
+    """Queue a job and return its record immediately."""
     if agent not in AGENTS:
         raise ValueError(f"Unknown agent: {agent}. Available: {', '.join(AGENTS)}")
     if not _find_bin(AGENTS[agent]["bin"]):
@@ -344,7 +344,7 @@ def submit(agent: str, prompt: str, workdir: str, mode: str = "read", model: str
 
 
 def _spawn_runner(job_id: str, d: Path) -> dict:
-    """Linux'ta ayrı bir systemd birimi dener; böylece MCP sunucusu kapansa da görev sürer."""
+    """On Linux, try a separate systemd unit so the job survives an MCP server restart."""
     runner = [sys.executable, "-m", "agentq", "_run", job_id]
     if (os.environ.get("AGENTQ_LAUNCHER", "auto") == "auto"
             and sys.platform.startswith("linux") and shutil.which("systemd-run")):
@@ -365,7 +365,7 @@ def status(job_id: str) -> dict:
     d = _job_dir(job_id)
     m = _read_meta(d)
     if m["status"] == "running" and not _pid_alive(m.get("pid")):
-        m = _read_meta(d)  # görev tam bu arada bitmiş olabilir
+        m = _read_meta(d)  # the job may have finished in the meantime
         if m["status"] == "running":
             m = _update(d, status="failed", error="The runner process ended unexpectedly", finished=_now())
     return m
@@ -387,7 +387,7 @@ def cancel(job_id: str) -> dict:
     if status(job_id)["status"] not in ("queued", "running"):
         return _read_meta(d)
     m = _update(d, status="cancelled", finished=_now())
-    # Yalnızca ajan durdurulur; çalıştırıcı temizliği kendisi yapar
+    # Stop only the agent; the runner does its own cleanup
     if _pid_alive(m.get("child_pid")):
         try:
             os.killpg(m["child_pid"], signal.SIGTERM)
@@ -397,7 +397,7 @@ def cancel(job_id: str) -> dict:
 
 
 def cleanup(job_id: str, delete_branch: bool = False) -> dict:
-    """İncelenen write görevinin worktree'sini kaldırır; branch varsayılan olarak kalır."""
+    """Remove the worktree of a reviewed write job; the branch stays by default."""
     d = _job_dir(job_id)
     m = status(job_id)
     if m["status"] in ("queued", "running") or (m["status"] == "cancelled" and _pid_alive(m.get("pid"))):

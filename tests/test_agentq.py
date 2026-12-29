@@ -1,4 +1,4 @@
-"""Uçtan uca testler: gerçek git reposu, gerçek süreçler, sahte ajan."""
+"""End-to-end tests: real git repository, real processes, fake agent."""
 import importlib
 import json
 import subprocess
@@ -45,7 +45,7 @@ def wait(core, job_id, states=("done", "failed", "timeout"), limit=20):
 
 
 def settle(core, pid):
-    """Çalıştırıcının temizliği bitirmesini bekler."""
+    """Wait until the runner has finished cleaning up."""
     end = time.time() + 15
     while core._pid_alive(pid) and time.time() < end:
         time.sleep(0.05)
