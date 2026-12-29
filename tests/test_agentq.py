@@ -29,7 +29,8 @@ def env(tmp_path, monkeypatch):
     args = [FAKE, "{output}", "{prompt}"]
     cfg = tmp_path / "agents.json"
     cfg.write_text(json.dumps({"agents": {"fake": {"bin": sys.executable, "read_args": args, "write_args": args},
-                                         "piped": {"bin": sys.executable, "read_args": args[:2]}}}))
+                                         "piped": {"bin": sys.executable, "read_args": args[:2],
+                                                   "env": ["MY_AGENT_KEY"]}}}))
     for k, v in {"AGENTQ_HOME": tmp_path / "q", "AGENTQ_CONFIG": cfg, "AGENTQ_ALLOWED_ROOTS": tmp_path,
                  "AGENTQ_MAX_PARALLEL": 2, "AGENTQ_LAUNCHER": "popen", "AGENTQ_POLL_SECONDS": 0.1,
                  "MCP_SECRET": "leak"}.items():
@@ -170,3 +171,107 @@ def test_mcp_tools_are_registered():
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     assert names == {"agent_submit", "agent_status", "agent_result", "agent_cancel",
                      "agent_list", "agent_cleanup", "agent_info"}
+
+
+def test_common_credentials_are_held_back_unless_the_agent_needs_them(env, monkeypatch):
+    core, repo = env
+    secret = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD",
+              "DATABASE_URL", "MY_AGENT_KEY"]
+    for name in secret:
+        monkeypatch.setenv(name, "x")
+    seen = {}
+    for agent in ("fake", "piped"):
+        m = wait(core, core.submit(agent, "ENV", str(repo))["job_id"])
+        seen[agent] = set((core.JOBS / m["job_id"] / "last_message.txt.env").read_text().splitlines())
+    assert not seen["fake"] & set(secret)
+    assert seen["piped"] & set(secret) == {"MY_AGENT_KEY"}
+
+
+def test_codex_keeps_only_its_own_key(env, monkeypatch):
+    core, _ = env
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    e = core._agent_env("codex")
+    assert "OPENAI_API_KEY" in e and "ANTHROPIC_API_KEY" not in e
+
+
+def test_antigravity_permission_prompts_are_skipped_only_on_request(env, tmp_path):
+    core, _ = env
+    flag = "--dangerously-skip-permissions"
+    for mode in ("read", "write"):
+        cmd = core._build_cmd("antigravity", None, mode, ".", "x", tmp_path)[0]
+        assert flag not in cmd and cmd[-1].startswith("Shell commands are not available")
+    core.AGENTS["antigravity"]["skip_permissions"] = True
+    cmd = core._build_cmd("antigravity", None, "write", ".", "x", tmp_path)[0]
+    assert flag in cmd and cmd[-1] == "x"
+
+
+def test_denied_actions_are_reported(env, tmp_path):
+    core, _ = env
+    (tmp_path / "output.log").write_text('agy: notice\n{"status": "SUCCESS", "response": "", '
+                                         '"denied_actions": [{"action": "command"}]}')
+    text, _, blocked = core._parse_output("antigravity", tmp_path)
+    assert blocked and text.startswith("[denied without permission: command]")
+
+
+@pytest.mark.parametrize("how", ["timeout", "cancel", "fail"])
+def test_unfinished_work_is_not_committed(env, how):
+    core, repo = env
+    prompt = "EDIT FAIL" if how == "fail" else "EDIT SLEEP"
+    j = core.submit("fake", prompt, str(repo), "write", timeout=3 if how == "timeout" else 60)["job_id"]
+    if how == "cancel":
+        m = wait(core, j, ("running",))
+        while not (core.WORKTREES / j / "new.txt").exists():
+            time.sleep(0.05)
+        core.cancel(j)
+        settle(core, m["pid"])
+    else:
+        wait(core, j)
+    m = core.status(j)
+    assert git(repo, "rev-parse", m["branch"]) == m["base_ref"] and "commit" not in m
+    assert "not committed" in m["warning"]
+    assert "+hello" in core.result(j, True)["diff"]
+
+
+def test_cleanup_reports_a_branch_it_could_not_delete(env):
+    core, repo = env
+    m = wait(core, core.submit("fake", "EDIT", str(repo), "write")["job_id"])
+    core.cleanup(m["job_id"])
+    git(repo, "switch", "-q", m["branch"])  # git refuses to delete the current branch
+    with pytest.raises(RuntimeError):
+        core.cleanup(m["job_id"], delete_branch=True)
+    assert not core.status(m["job_id"]).get("branch_deleted")
+    git(repo, "switch", "-q", "main")
+    assert core.cleanup(m["job_id"], delete_branch=True)["branch_deleted"]
+
+
+def test_waiting_jobs_start_in_order(env):
+    core, repo = env
+    ids = []
+    for _ in range(7):
+        ids.append(core.submit("fake", "SLEEP SHORT", str(repo))["job_id"])
+        while not core.status(ids[-1]).get("pid"):  # the runner has joined the queue
+            time.sleep(0.02)
+    for i in ids:
+        wait(core, i, limit=40)
+    child = [core.status(i)["started_ns"] for i in ids]
+    assert child == sorted(child)
+
+
+def test_queued_job_with_a_dead_runner_does_not_block_the_queue(env):
+    core, repo = env
+    dead = core.JOBS / "20000101-000000-dead"
+    dead.mkdir(parents=True)
+    core._write_meta(dead, {"job_id": dead.name, "status": "queued", "queued_ns": 1, "pid": 2**22 + 12345,
+                            "created": "2000-01-01T00:00:00+00:00"})
+    assert wait(core, core.submit("fake", "x", str(repo))["job_id"])["status"] == "done"
+    assert core.status(dead.name)["status"] == "failed"
+
+
+def test_large_output_is_bounded(env):
+    core, repo = env
+    m = wait(core, core.submit("fake", "NOISE FAIL", str(repo))["job_id"])
+    d = core.JOBS / m["job_id"]
+    assert (d / "output.log").stat().st_size == 5_000_000
+    assert len(core._tail(d / "output.log", 1000)) == 1000
+    assert (d / "result.txt").stat().st_size < 10_000

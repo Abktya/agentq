@@ -24,8 +24,10 @@ I designed agentq for my own work and built it with Claude and Codex. This repos
 - **Read-only is the default.** Most delegated work is review or investigation, so editing has to be asked for.
 - **"Done" is not proof.** The tool description tells the lead agent to read the diff and run the tests. agentq never merges.
 - **Every job has a time limit.** A stalled agent is stopped and marked `timeout`.
+- **Unfinished work is not committed.** If a job fails, times out or is cancelled, its edits stay in the worktree and in `diff.patch` until you decide.
+- **Waiting jobs start in order.** First in, first out.
 - **Failures are recorded.** Each job keeps its prompt, raw output, exit code and diff on disk.
-- **Some secrets are held back.** Environment variables matching `AGENTQ_SCRUB_ENV` are not passed to agents.
+- **Credentials are held back.** Environment variables that look like keys, tokens or passwords are not passed on, except the ones an agent needs for its own sign-in.
 
 ## Install
 
@@ -61,12 +63,17 @@ agentq cleanup <job_id> --delete-branch
 
 Point `AGENTQ_CONFIG` at a JSON file. [examples/agents.json](examples/agents.json) shows a Codex wrapper for a cheaper model and a generic command. The placeholders `{prompt}`, `{model}`, `{cwd}` and `{output}` must each be a whole argument. Leave `{prompt}` out to send the prompt on standard input.
 
+An entry can also have:
+
+- `"env": ["MY_KEY"]`: variables this agent may see although they match a held-back pattern. Codex already gets `OPENAI_API_KEY` and `CODEX_API_KEY`; Antigravity gets `GEMINI_API_KEY` and `GOOGLE_API_KEY`.
+- `"skip_permissions": true` (Antigravity only): approve every action without asking. Without it, Antigravity is told to use its file tools only. It can read and edit files, but it cannot run shell commands such as your tests. A job that ends with nothing but a denied command is marked `failed`.
+
 | Variable | Default | Purpose |
 |---|---|---|
 | `AGENTQ_HOME` | `~/.agentq` | Job records and worktrees |
 | `AGENTQ_ALLOWED_ROOTS` | Your home folder | Folders agents may be started in, separated by `:` (`;` on Windows) |
 | `AGENTQ_MAX_PARALLEL` | `3` | Jobs running at once |
-| `AGENTQ_SCRUB_ENV` | `MCP_*,AUTH0_*,TOKEN` | Environment variables to hold back |
+| `AGENTQ_SCRUB_ENV` | Names containing `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, or ending in `_KEY`, and similar | Comma-separated patterns of environment variables to hold back. Replaces the default list |
 | `AGENTQ_LAUNCHER` | `auto` | `popen` turns off `systemd-run` on Linux |
 
 On Linux, jobs start through `systemd-run --user` when it is available, so they survive a restart of the MCP server. They then see your systemd user environment, not your shell's. If an agent needs an API key from the shell, set `AGENTQ_LAUNCHER=popen`.
@@ -75,7 +82,9 @@ On Windows, use PowerShell or any terminal; the commands are the same. Agents in
 
 ## Limits
 
-- **A worktree is not a security sandbox.** It keeps edits apart, but it does not stop a hostile process from reading other files or using the network. Each agent's own sandbox does that job. Antigravity runs with its permission prompts turned off, because nobody is there to answer them.
+- **A worktree is not a security sandbox.** It keeps edits apart, but it does not stop a hostile process from reading other files or using the network. Each agent's own sandbox does that job. For untrusted code or prompts, run agentq in a container or under a separate user account.
+- Holding back environment variables does not hide credentials stored in files, such as `~/.aws` or an agent's own sign-in.
+- An agent that makes its own commits keeps them on its branch, even if the job fails later.
 - Read-only depends on the agent respecting it. With `--inplace` there is no worktree to discard.
 - Prompts and outputs are stored as plain text in `AGENTQ_HOME`.
 - Agents see committed code only, unless you use `--inplace`.

@@ -11,6 +11,11 @@ if "EDIT" in prompt:
     open("new.txt", "w").write("hello\n")
 if "COMMIT" in prompt:
     subprocess.run("git add -A && git -c user.name=a -c user.email=a@a commit -qm own", shell=True, check=True)
+if "NOISE" in prompt:
+    sys.stdout.write("x" * 5_000_000)
+    sys.stdout.flush()
+if "ENV" in prompt:
+    open(output + ".env", "w").write("\n".join(os.environ))
 if "SPAWN" in prompt:
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     open(output + ".child", "w").write(str(child.pid))
