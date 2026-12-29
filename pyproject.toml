@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentq"
+version = "0.1.0"
+description = "Isolated job queue that lets a lead agent delegate to other coding agents over MCP"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [{ name = "Ahmet Baktiaya" }]
+dependencies = ["mcp>=1.2,<2"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+agentq = "agentq.__main__:main"
+agentq-mcp = "agentq.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

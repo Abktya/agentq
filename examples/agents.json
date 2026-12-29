@@ -1,0 +1,16 @@
+{
+  "agents": {
+    "cheap": {
+      "kind": "codex",
+      "bin": "codex-cheap",
+      "desc": "Codex CLI wrapper pointed at a lower-cost model"
+    },
+    "my-agent": {
+      "kind": "command",
+      "bin": "my-agent-cli",
+      "read_args": ["--read-only", "--out", "{output}", "{prompt}"],
+      "write_args": ["--out", "{output}", "{prompt}"],
+      "desc": "Any CLI that takes a prompt"
+    }
+  }
+}
